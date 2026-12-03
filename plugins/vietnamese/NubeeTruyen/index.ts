@@ -3,6 +3,7 @@ import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
 import { NekoriBasePlugin } from '@nekori/plugin';
 import { ContentType, ContentWarning } from '@nekori/pluginMetadata';
+import { getUserAgent } from '@nekori/utils';
 import { CheerioAPI, load as parseHTML } from 'cheerio';
 
 import { Plugin } from '@/types/plugin';
@@ -16,18 +17,34 @@ const stripWatermark = (text: string): string =>
 const BLOCK_MESSAGE =
   'Mạng của bạn đang bị Nubee Truyện tạm chặn. Mở WebView của plugin để đọc bình thường hoặc thử lại sau.';
 
+// Server 403s empty / okhttp User-Agents (Cloudflare worker "Forbidden").
+// Browser-like UAs (desktop or mobile) pass; use the host-configured one.
+const userAgent = () => getUserAgent();
+
 class NubeeTruyenPlugin extends NekoriBasePlugin {
   id = 'nubeetruyen';
   name = 'Nubee Truyện';
   icon = 'icon.png';
   site = 'https://nubeetruyen.com';
-  version = '1.0.0';
+  version = '1.1.0';
 
   contentType = ContentType.NOVEL;
   contentWarning = ContentWarning.MIXED;
 
+  // Cover images live on the same host — UA override applies there too.
+  get imageRequestInit(): Plugin.ImageRequestInit {
+    return {
+      headers: {
+        'User-Agent': userAgent(),
+        Referer: this.site + '/',
+      },
+    };
+  }
+
   private async fetchHtml(url: string): Promise<string> {
-    const res = await fetchApi(url);
+    const res = await fetchApi(url, {
+      headers: { 'User-Agent': userAgent() },
+    });
     if (!res.ok) {
       if (res.status === 403) throw new Error(BLOCK_MESSAGE);
       throw new Error(`HTTP ${res.status} khi tải ${url}`);
@@ -153,19 +170,30 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
     return novel;
   }
 
+  private checkpointContent(): Plugin.ChapterContent {
+    return {
+      state: 'checkpoint',
+      type: 'novel',
+      html: `<p>${BLOCK_MESSAGE}</p>`,
+      checkpointMessage: BLOCK_MESSAGE,
+      noCache: true,
+      noPrefetch: true,
+    };
+  }
+
   async parseChapter(chapterPath: string): Promise<Plugin.ChapterContent> {
-    const html = await this.fetchHtml(this.site + chapterPath);
+    const res = await fetchApi(this.site + chapterPath, {
+      headers: { 'User-Agent': userAgent() },
+    });
+    if (res.status === 403) return this.checkpointContent();
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} khi tải ${chapterPath}`);
+    }
+    const html = await res.text();
     const $ = parseHTML(html);
 
     if ($('title').text().includes('Mạng bị chặn')) {
-      return {
-        state: 'checkpoint',
-        type: 'novel',
-        html: `<p>${BLOCK_MESSAGE}</p>`,
-        checkpointMessage: BLOCK_MESSAGE,
-        noCache: true,
-        noPrefetch: true,
-      };
+      return this.checkpointContent();
     }
 
     const parts: string[] = [];
