@@ -49,8 +49,7 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
   private get requestHeaders(): Record<string, string> {
     return {
       'User-Agent': userAgent(),
-      Accept:
-        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
       'Upgrade-Insecure-Requests': '1',
       'Sec-Fetch-Dest': 'document',
