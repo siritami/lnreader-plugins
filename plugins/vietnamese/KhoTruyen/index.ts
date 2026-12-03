@@ -58,8 +58,6 @@ class KhoTruyenPlugin extends NekoriBasePlugin {
   version = '1.0.0';
 
   contentType = ContentType.NOVEL;
-  // The warehouse mixes adult-tagged novels; the plugin only serves the
-  // text-novel collection but some entries are 18+.
   contentWarning = ContentWarning.MIXED;
 
   get imageRequestInit(): Plugin.ImageRequestInit {
@@ -97,7 +95,6 @@ class KhoTruyenPlugin extends NekoriBasePlugin {
     { filters }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
     const params = new URLSearchParams();
-    // Only the text-novel collection — never manga or hentai.
     params.set('type', 'novel');
     params.set('paginated', '1');
     params.set('page', String(pageNo));
@@ -135,8 +132,6 @@ class KhoTruyenPlugin extends NekoriBasePlugin {
       status = NovelStatus.OnHiatus;
     }
 
-    // Taxonomy groups mix content-type markers ("novel") with real genres —
-    // keep only entries of the actual genre group.
     const genres = (story.taxonomies || [])
       .filter(t => t.group === 'genre')
       .map(t => t.name)
@@ -147,7 +142,6 @@ class KhoTruyenPlugin extends NekoriBasePlugin {
       .sort((a, b) => a.num - b.num)
       .map(ch => ({
         name: ch.title || `Chương ${ch.num}`,
-        // Encode both slugs so parseChapter needs no extra request.
         path: `${story.slug}@@${ch.slug}`,
         chapterNumber: ch.num,
         releaseTime: ch.publishedAt || ch.updatedAt || undefined,
@@ -174,8 +168,6 @@ class KhoTruyenPlugin extends NekoriBasePlugin {
       throw new Error('Đường dẫn chương không hợp lệ');
     }
 
-    // The API returns the whole story object with the requested chapter's
-    // body embedded in its chapters array.
     const story: KhoStory = await this.apiGet(
       `${API_BASE}/stories/${storySlug}/chapters/${chapterSlug}`,
     );
