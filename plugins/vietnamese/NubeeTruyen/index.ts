@@ -15,7 +15,10 @@ const stripWatermark = (text: string): string =>
   text.replace(/[\u200B\u200C\u200D\u2060\uFEFF]/g, '');
 
 const BLOCK_MESSAGE =
-  'Mạng của bạn đang bị Nubee Truyện tạm chặn. Mở WebView của plugin để đọc bình thường hoặc thử lại sau.';
+  'Nubee Truyện đang tạm chặn lượt đọc không đăng nhập từ mạng của bạn. Mở WebView của plugin, đăng nhập (miễn phí qua Google), rồi tải lại chương.';
+
+const LOGIN_MESSAGE =
+  'Chương này yêu cầu đăng nhập. Mở WebView của plugin, đăng nhập (miễn phí qua Google), rồi tải lại chương.';
 
 // Server 403s empty / okhttp User-Agents (Cloudflare worker "Forbidden").
 // Browser-like UAs (desktop or mobile) pass; use the host-configured one.
@@ -26,7 +29,7 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
   name = 'Nubee Truyện';
   icon = 'icon.png';
   site = 'https://nubeetruyen.com';
-  version = '1.1.0';
+  version = '1.1.1';
 
   contentType = ContentType.NOVEL;
   contentWarning = ContentWarning.MIXED;
@@ -41,9 +44,26 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
     };
   }
 
+  // Mimic browser navigation requests. The Cloudflare worker in front of
+  // the site 403s bot-shaped requests (okhttp UA, XHR-style fetches).
+  private get requestHeaders(): Record<string, string> {
+    return {
+      'User-Agent': userAgent(),
+      Accept:
+        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+      'Upgrade-Insecure-Requests': '1',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none',
+      'Sec-Fetch-User': '?1',
+      Referer: this.site + '/',
+    };
+  }
+
   private async fetchHtml(url: string): Promise<string> {
     const res = await fetchApi(url, {
-      headers: { 'User-Agent': userAgent() },
+      headers: this.requestHeaders,
     });
     if (!res.ok) {
       if (res.status === 403) throw new Error(BLOCK_MESSAGE);
@@ -156,6 +176,8 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
       // Fetching them blocks the visitor IP — skip them entirely.
       if ($(li).is('[hidden]')) return;
       const anchor = $(li).find('a').first();
+      // Trap links also carry rel="nofollow"; real chapters never do.
+      if ((anchor.attr('rel') || '').includes('nofollow')) return;
       const href = anchor.attr('href');
       const name = anchor.text().trim();
       if (!href || !name || href.includes('nguoi-dich')) return;
@@ -170,12 +192,12 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
     return novel;
   }
 
-  private checkpointContent(): Plugin.ChapterContent {
+  private checkpointContent(message: string): Plugin.ChapterContent {
     return {
       state: 'checkpoint',
       type: 'novel',
-      html: `<p>${BLOCK_MESSAGE}</p>`,
-      checkpointMessage: BLOCK_MESSAGE,
+      html: `<p>${message}</p>`,
+      checkpointMessage: message,
       noCache: true,
       noPrefetch: true,
     };
@@ -183,9 +205,9 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
 
   async parseChapter(chapterPath: string): Promise<Plugin.ChapterContent> {
     const res = await fetchApi(this.site + chapterPath, {
-      headers: { 'User-Agent': userAgent() },
+      headers: this.requestHeaders,
     });
-    if (res.status === 403) return this.checkpointContent();
+    if (res.status === 403) return this.checkpointContent(BLOCK_MESSAGE);
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} khi tải ${chapterPath}`);
     }
@@ -193,7 +215,13 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
     const $ = parseHTML(html);
 
     if ($('title').text().includes('Mạng bị chặn')) {
-      return this.checkpointContent();
+      return this.checkpointContent(BLOCK_MESSAGE);
+    }
+
+    // From chapter 4 onward the site shows a login wall
+    // ("Đăng nhập để đọc tiếp") with only a short excerpt for guests.
+    if ($('.doc-chu').length === 0 && $('.can-dang-nhap').length) {
+      return this.checkpointContent(LOGIN_MESSAGE);
     }
 
     const parts: string[] = [];
