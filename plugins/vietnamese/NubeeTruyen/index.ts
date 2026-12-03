@@ -29,7 +29,7 @@ class NubeeTruyenPlugin extends NekoriBasePlugin {
   name = 'Nubee Truyện';
   icon = 'icon.png';
   site = 'https://nubeetruyen.com';
-  version = '1.1.1';
+  version = '1.0.0';
 
   contentType = ContentType.NOVEL;
   contentWarning = ContentWarning.MIXED;
