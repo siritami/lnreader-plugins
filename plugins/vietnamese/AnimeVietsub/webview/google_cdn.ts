@@ -59,6 +59,52 @@ export function extractAvsToken(html: string): string | null {
   return null;
 }
 
+let lastPlayerUrl = '';
+
+/** Player page URL of the last resolved stream (used as Referer for segments). */
+export function getAvsPlayerUrl(): string {
+  return lastPlayerUrl;
+}
+
+/**
+ * Compute the `pv` fingerprint the playlist endpoint now requires.
+ * The player page ships a self-contained script that builds a detached DOM
+ * tree and folds it into `window._avsPv`; run it and read the result.
+ */
+export function computeAvsPv(html: string): string {
+  const marker = html.indexOf('_avsPv');
+  if (marker < 0) return '';
+  const start = html.lastIndexOf('<script', marker);
+  const end = html.indexOf('</script>', marker);
+  if (start < 0 || end < 0) return '';
+  const open = html.indexOf('>', start);
+  if (open < 0 || open > end) return '';
+  const script = html.slice(open + 1, end).trim();
+  if (!script) return '';
+  const w = window as unknown as Record<string, unknown>;
+  const previous = w._avsPv;
+  try {
+    // eslint-disable-next-line no-new-func
+    new Function(script)();
+    const pv = typeof w._avsPv === 'string' ? (w._avsPv as string) : '';
+    debugLog('pv=' + pv);
+    return pv;
+  } catch (e) {
+    debugLog('pv compute failed: ' + (e instanceof Error ? e.message : e));
+    return '';
+  } finally {
+    if (previous === undefined) {
+      try {
+        delete w._avsPv;
+      } catch {
+        //
+      }
+    } else {
+      w._avsPv = previous;
+    }
+  }
+}
+
 function b64urlToString(b64: string): string {
   let s = b64.replace(/-/g, '+').replace(/_/g, '/');
   while (s.length % 4 !== 0) s += '=';
@@ -545,7 +591,12 @@ async function decryptGoogleApisCdn(
         '/playlist/' +
         videoHash +
         '/playlist.m3u8?token=' +
-        encodeURIComponent(avsToken);
+        encodeURIComponent(avsToken) +
+        '&fc=' +
+        encodeURIComponent(btoa(new URL(baseUrl).hostname)) +
+        '&pv=' +
+        encodeURIComponent(computeAvsPv(html));
+      lastPlayerUrl = playerUrl;
       const m3u8Res = await nativeFetch(
         m3u8Url,
         Object.assign({ Referer: playerUrl }, bypassHeaders()),

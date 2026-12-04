@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-this-alias */
 import { fetchAjaxPlayer } from './ajax';
-import { getAvsUa, resolveGoogleApisCdn } from './google_cdn';
+import { getAvsPlayerUrl, getAvsUa, resolveGoogleApisCdn } from './google_cdn';
 import type { PlayerConfig, ResolvedMedia } from './types';
 import { debugLog, initUtils, showError } from './utils';
 
@@ -78,7 +78,8 @@ void window
         headers: isLocal
           ? undefined
           : {
-              Referer: 'https://stream.googleapiscdn.com/',
+              Referer:
+                getAvsPlayerUrl() || 'https://storage.googleapiscdn.com/',
               'User-Agent': getAvsUa(),
             },
       });
@@ -293,7 +294,7 @@ void window
                 if (/googleusercontent|stream\.googleapis/i.test(String(url))) {
                   xhr.setRequestHeader(
                     'Referer',
-                    'https://stream.googleapiscdn.com/',
+                    getAvsPlayerUrl() || 'https://storage.googleapiscdn.com/',
                   );
                 }
               } catch {
