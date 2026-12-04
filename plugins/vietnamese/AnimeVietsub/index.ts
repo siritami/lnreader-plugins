@@ -15,8 +15,8 @@ class AnimeVietsubPlugin extends NekoriBasePlugin {
   id = 'animevietsub';
   name = 'AnimeVietsub';
   icon = 'icon.png';
-  site = 'https://animevietsub.news';
-  version = '1.2.6';
+  site = 'https://animevietsub.zone';
+  version = '1.2.7';
   minApiVersion = 2;
   filters = filters;
   contentType = ContentType.VIDEO;
@@ -175,7 +175,7 @@ class AnimeVietsubPlugin extends NekoriBasePlugin {
       showLatestNovels ? 'latest' : filters.sort?.value,
     );
     // Build URL
-    // https://animevietsub.li/danh-sach/category/genre_list/season/year/studio/age/country/?sort={value}
+    // https://animevietsub.zone/danh-sach/category/genre_list/season/year/studio/age/country/?sort={value}
     const html = await this.fetchHTML(url.toString());
     return this.parseListHtml(html);
   }
