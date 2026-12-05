@@ -1,10 +1,6 @@
 /* eslint-disable @typescript-eslint/no-this-alias */
 import { fetchAjaxPlayer } from './ajax';
-import {
-  getAvsPlayerOrigin,
-  getAvsUa,
-  resolveGoogleApisCdn,
-} from './google_cdn';
+import { resolveGoogleApisCdn } from './google_cdn';
 import type { PlayerConfig, ResolvedMedia } from './types';
 import { debugLog, initUtils, showError } from './utils';
 
@@ -67,24 +63,13 @@ void window
       url: string,
       signal?: AbortSignal,
     ): Promise<ArrayBuffer> {
-      const isLocal = /^(blob:|data:)/i.test(url);
-      // docs/core-player: blob/data → window.fetch; http → reader.fetch
-      const fetchFn = isLocal
-        ? fetch.bind(window)
-        : // @ts-ignore
-          window.nekori! && window.nekori!.fetch
-          ? // @ts-ignore
-            window.nekori!.fetch.bind(window.nekori!)
-          : fetch;
-      const res = await fetchFn(url, {
-        credentials: 'include',
+      // Direct WebView fetch with omitted credentials: the CDN sends no
+      // Access-Control-Allow-Credentials, and the host proxy (OkHttp on
+      // Android) has no browser TLS fingerprint so Cloudflare challenges it.
+      const res = await fetch(url, {
+        credentials: 'omit',
         signal,
-        headers: isLocal
-          ? undefined
-          : {
-              Referer: getAvsPlayerOrigin(),
-              'User-Agent': getAvsUa(),
-            },
+        headers: { Accept: '*/*' },
       });
       if (!res.ok) {
         throw new Error('HTTP ' + res.status + ' for ' + url.slice(0, 120));
@@ -292,15 +277,6 @@ void window
           // docs.md: hlsJsConfig → Hls constructor. fLoader slices BYTERANGE.
           await player.playHls(file, {
             fLoader: createAvsFragmentLoader(),
-            xhrSetup: (xhr: any, url: string) => {
-              try {
-                if (/googleusercontent|stream\.googleapis/i.test(String(url))) {
-                  xhr.setRequestHeader('Referer', getAvsPlayerOrigin());
-                }
-              } catch {
-                //
-              }
-            },
           });
           return;
         }

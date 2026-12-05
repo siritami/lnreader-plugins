@@ -16,7 +16,7 @@ class AnimeVietsubPlugin extends NekoriBasePlugin {
   name = 'AnimeVietsub';
   icon = 'icon.png';
   site = 'https://animevietsub.zone';
-  version = '1.2.8';
+  version = '1.2.9';
   minApiVersion = 2;
   filters = filters;
   contentType = ContentType.VIDEO;

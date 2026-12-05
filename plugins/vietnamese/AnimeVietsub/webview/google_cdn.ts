@@ -1,17 +1,22 @@
 import { b64urlDecode, descramble, stringUnshuffle } from './crypto';
-import { nativeFetch, nativeFetchBytes } from './fetch';
 import type { ResolvedMedia } from './types';
-import { cleanupIframe, debugLog } from './utils';
+import { debugLog } from './utils';
 
 /**
  * Decrypt googleapiscdn player playlists into playable HLS sources.
  *
  * 1) Join split avsToken string literals on the player page
- * 2) GET the player HTML + encrypted playlist (up to 3 attempts)
+ * 2) GET the player HTML + encrypted playlist
  * 3) AES-GCM decrypt the concatenated `_t` fragments (envelope cn/sk/ts/uid)
  * 4) url-cipher AES-CTR on `/hls/?e=` → real http segment URLs
  *    (lh3.googleusercontent PNG files; AES-128 TS at #EXT-X-BYTERANGE offset)
  * 5) Inline seg-key URIs, build a data: m3u8 keeping KEY/BYTERANGE/EXTINF
+ *
+ * All requests go through the WebView's own network stack with
+ * `credentials: 'omit'`. The host proxy (OkHttp on Android) has no browser TLS
+ * fingerprint, so Cloudflare answers it with a managed challenge; and the CDN
+ * sends no `Access-Control-Allow-Credentials`, so `credentials: 'include'`
+ * fails CORS. Omitting credentials satisfies both.
  */
 
 export function getAvsUa(): string {
@@ -25,11 +30,30 @@ function bypassHeaders(referer?: string): Record<string, string> {
     Accept:
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'vi,en-US;q=0.9,en;q=0.8',
-    'Upgrade-Insecure-Requests': '1',
-    'User-Agent': getAvsUa(),
   };
   if (referer) h.Referer = referer;
   return h;
+}
+
+/** Fetch through the WebView network stack without cookies (see file header). */
+async function cdnFetch(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<{ status: number; text: string; headers: Record<string, string> }> {
+  const r = await fetch(url, { credentials: 'omit', headers });
+  const h: Record<string, string> = {};
+  r.headers.forEach((v, k) => {
+    h[k.toLowerCase()] = v;
+  });
+  return { status: r.status, text: await r.text(), headers: h };
+}
+
+async function cdnFetchBytes(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<{ status: number; bytes: Uint8Array }> {
+  const r = await fetch(url, { credentials: 'omit', headers });
+  return { status: r.status, bytes: new Uint8Array(await r.arrayBuffer()) };
 }
 
 /** Join all `"…"` chunks after `const avsToken =` into one JWT. */
@@ -61,24 +85,9 @@ export function extractAvsToken(html: string): string | null {
 
 let lastPlayerUrl = '';
 
-/** Player page URL of the last resolved stream (used as Referer for segments). */
+/** Player page URL of the last resolved stream. */
 export function getAvsPlayerUrl(): string {
   return lastPlayerUrl;
-}
-
-/**
- * Origin-only referer of the player origin.
- * Chromium's network stack kills lh3.googleusercontent.com requests whose
- * Referer carries the full `/player/<hash>` path (net::ERR_BLOCKED_BY_CLIENT);
- * the real site player sends the bare origin, so mirror that.
- */
-export function getAvsPlayerOrigin(): string {
-  const url = lastPlayerUrl || 'https://storage.googleapiscdn.com/';
-  try {
-    return new URL(url).origin + '/';
-  } catch {
-    return 'https://storage.googleapiscdn.com/';
-  }
 }
 
 /**
@@ -231,7 +240,7 @@ async function inlineSegmentKeys(
   await Promise.all(
     uris.map(async uri => {
       try {
-        const res = await nativeFetchBytes(
+        const res = await cdnFetchBytes(
           uri,
           Object.assign({ Referer: playerUrl }, bypassHeaders()),
         );
@@ -507,148 +516,66 @@ async function processEncryptedM3u8(
 export async function resolveGoogleApisCdn(
   playerUrl: string,
 ): Promise<ResolvedMedia> {
-  const overlay = document.createElement('div');
-  overlay.setAttribute('data-avs-challenge-overlay', '');
-  overlay.style.cssText = [
-    'position:fixed',
-    'inset:0',
-    'z-index:2147483647',
-    'background:#111',
-    'visibility:hidden',
-    'opacity:0',
-    'pointer-events:none',
-  ].join(';');
-
-  const iframe = document.createElement('iframe');
-  iframe.title = 'Cloudflare verification';
-  iframe.style.cssText = [
-    'display:block',
-    'width:100%',
-    'height:100%',
-    'border:0',
-    'background:#fff',
-  ].join(';');
-  iframe.src = playerUrl;
-  overlay.appendChild(iframe);
-  (document.body || document.documentElement).appendChild(overlay);
-
-  const iframeReady = new Promise<void>(resolve => {
-    iframe.addEventListener('load', () => resolve(), { once: true });
-  });
-  const maxWait = 8000;
-  debugLog('Đợi player iframe/cookie, tối đa ' + maxWait + 'ms…');
-  await Promise.race([
-    iframeReady,
-    new Promise<void>(resolve => setTimeout(resolve, maxWait)),
-  ]);
-  debugLog('Player iframe loaded, polling clearance/token…');
-
-  try {
-    return await decryptGoogleApisCdn(playerUrl, iframe, overlay);
-  } catch (err) {
-    cleanupIframe(iframe);
-    throw err;
-  }
+  return decryptGoogleApisCdn(playerUrl);
 }
 
-/** Fetch player page + playlist after Cloudflare clearance, then decrypt it. */
-async function decryptGoogleApisCdn(
-  playerUrl: string,
-  iframe: HTMLIFrameElement,
-  overlay: HTMLElement,
-): Promise<ResolvedMedia> {
+/** Fetch player page + playlist, then decrypt it. */
+async function decryptGoogleApisCdn(playerUrl: string): Promise<ResolvedMedia> {
   const videoHash = (playerUrl.match(/\/player\/([0-9a-f]+)/) || [])[1];
   const baseUrl = (playerUrl.match(/^(https?:\/\/[^/]+)/) || [])[1];
   if (!videoHash || !baseUrl) {
     throw new Error('Không tìm thấy video hash/baseUrl trong URL player.');
   }
 
-  const maxAttempts = 120;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const playerRes = await nativeFetch(playerUrl, bypassHeaders(playerUrl));
-      const html = playerRes.text;
-      const avsToken = extractAvsToken(html);
-      if (!avsToken) {
-        debugLog(
-          'player page no avsToken attempt=' +
-            attempt +
-            ' HTTP=' +
-            playerRes.status +
-            ' html=' +
-            html.length +
-            (playerRes.status !== 200
-              ? ' body=' + html.slice(0, 60).replace(/\s+/g, ' ')
-              : ''),
-        );
-        if (attempt === 3) {
-          debugLog('Cloudflare cần tương tác, hiển thị trang xác minh…');
-          overlay.style.visibility = 'visible';
-          overlay.style.opacity = '1';
-          overlay.style.pointerEvents = 'auto';
-        }
-        if (attempt < maxAttempts) {
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
-        continue;
-      }
-      debugLog(
-        'token ok attempt=' +
-          attempt +
-          ' len=' +
-          avsToken.length +
-          ' html=' +
-          html.length,
-      );
-      overlay.style.visibility = 'hidden';
-      overlay.style.opacity = '0';
-      overlay.style.pointerEvents = 'none';
-
-      const m3u8Url =
-        baseUrl +
-        '/playlist/' +
-        videoHash +
-        '/playlist.m3u8?token=' +
-        encodeURIComponent(avsToken) +
-        '&fc=' +
-        encodeURIComponent(btoa(new URL(baseUrl).hostname)) +
-        '&pv=' +
-        encodeURIComponent(computeAvsPv(html));
-      lastPlayerUrl = playerUrl;
-      const m3u8Res = await nativeFetch(
-        m3u8Url,
-        Object.assign({ Referer: playerUrl }, bypassHeaders()),
-      );
-      const m3u8Text = m3u8Res.text;
-      debugLog('playlist HTTP=' + m3u8Res.status + ' size=' + m3u8Text.length);
-
-      const decrypted = await processEncryptedM3u8(
-        m3u8Text,
-        m3u8Res.headers || {},
-        avsToken,
-      );
-      if (decrypted && decrypted.trim()) {
-        const segCount = decrypted
-          .split('\n')
-          .filter(l => l.trim().startsWith('http')).length;
-        debugLog('decrypt OK, ' + segCount + ' segments');
-        const playable = await inlineSegmentKeys(decrypted, playerUrl);
-        cleanupIframe(iframe);
-        return {
-          type: 'sources',
-          sources: [{ file: buildM3u8DataUri(playable), type: 'hls' }],
-        };
-      }
-      debugLog('decrypt FAILED attempt=' + attempt);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      debugLog('attempt ' + attempt + ' error: ' + message);
-    }
-    if (attempt < maxAttempts) {
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
+  const playerRes = await cdnFetch(playerUrl, bypassHeaders(playerUrl));
+  const html = playerRes.text;
+  const avsToken = extractAvsToken(html);
+  if (!avsToken) {
+    debugLog(
+      'player page no avsToken HTTP=' +
+        playerRes.status +
+        ' html=' +
+        html.length +
+        ' body=' +
+        html.slice(0, 60).replace(/\s+/g, ' '),
+    );
+    throw new Error('Không tải được trang player (Cloudflare chặn).');
   }
+  debugLog('token ok len=' + avsToken.length + ' html=' + html.length);
 
-  cleanupIframe(iframe);
-  throw new Error('Giải mã googleapis thất bại.');
+  const m3u8Url =
+    baseUrl +
+    '/playlist/' +
+    videoHash +
+    '/playlist.m3u8?token=' +
+    encodeURIComponent(avsToken) +
+    '&fc=' +
+    encodeURIComponent(btoa(new URL(baseUrl).hostname)) +
+    '&pv=' +
+    encodeURIComponent(computeAvsPv(html));
+  lastPlayerUrl = playerUrl;
+  const m3u8Res = await cdnFetch(
+    m3u8Url,
+    Object.assign({ Referer: playerUrl }, bypassHeaders()),
+  );
+  const m3u8Text = m3u8Res.text;
+  debugLog('playlist HTTP=' + m3u8Res.status + ' size=' + m3u8Text.length);
+
+  const decrypted = await processEncryptedM3u8(
+    m3u8Text,
+    m3u8Res.headers || {},
+    avsToken,
+  );
+  if (!decrypted || !decrypted.trim()) {
+    throw new Error('Giải mã googleapis thất bại.');
+  }
+  const segCount = decrypted
+    .split('\n')
+    .filter(l => l.trim().startsWith('http')).length;
+  debugLog('decrypt OK, ' + segCount + ' segments');
+  const playable = await inlineSegmentKeys(decrypted, playerUrl);
+  return {
+    type: 'sources',
+    sources: [{ file: buildM3u8DataUri(playable), type: 'hls' }],
+  };
 }
