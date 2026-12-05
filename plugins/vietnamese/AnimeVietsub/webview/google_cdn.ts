@@ -67,6 +67,21 @@ export function getAvsPlayerUrl(): string {
 }
 
 /**
+ * Origin-only referer of the player origin.
+ * Chromium's network stack kills lh3.googleusercontent.com requests whose
+ * Referer carries the full `/player/<hash>` path (net::ERR_BLOCKED_BY_CLIENT);
+ * the real site player sends the bare origin, so mirror that.
+ */
+export function getAvsPlayerOrigin(): string {
+  const url = lastPlayerUrl || 'https://storage.googleapiscdn.com/';
+  try {
+    return new URL(url).origin + '/';
+  } catch {
+    return 'https://storage.googleapiscdn.com/';
+  }
+}
+
+/**
  * Compute the `pv` fingerprint the playlist endpoint now requires.
  * The player page ships a self-contained script that builds a detached DOM
  * tree and folds it into `window._avsPv`; run it and read the result.
@@ -561,7 +576,10 @@ async function decryptGoogleApisCdn(
             ' HTTP=' +
             playerRes.status +
             ' html=' +
-            html.length,
+            html.length +
+            (playerRes.status !== 200
+              ? ' body=' + html.slice(0, 60).replace(/\s+/g, ' ')
+              : ''),
         );
         if (attempt === 3) {
           debugLog('Cloudflare cần tương tác, hiển thị trang xác minh…');

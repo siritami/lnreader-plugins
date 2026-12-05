@@ -1,6 +1,10 @@
 /* eslint-disable @typescript-eslint/no-this-alias */
 import { fetchAjaxPlayer } from './ajax';
-import { getAvsPlayerUrl, getAvsUa, resolveGoogleApisCdn } from './google_cdn';
+import {
+  getAvsPlayerOrigin,
+  getAvsUa,
+  resolveGoogleApisCdn,
+} from './google_cdn';
 import type { PlayerConfig, ResolvedMedia } from './types';
 import { debugLog, initUtils, showError } from './utils';
 
@@ -78,8 +82,7 @@ void window
         headers: isLocal
           ? undefined
           : {
-              Referer:
-                getAvsPlayerUrl() || 'https://storage.googleapiscdn.com/',
+              Referer: getAvsPlayerOrigin(),
               'User-Agent': getAvsUa(),
             },
       });
@@ -292,10 +295,7 @@ void window
             xhrSetup: (xhr: any, url: string) => {
               try {
                 if (/googleusercontent|stream\.googleapis/i.test(String(url))) {
-                  xhr.setRequestHeader(
-                    'Referer',
-                    getAvsPlayerUrl() || 'https://storage.googleapiscdn.com/',
-                  );
+                  xhr.setRequestHeader('Referer', getAvsPlayerOrigin());
                 }
               } catch {
                 //
