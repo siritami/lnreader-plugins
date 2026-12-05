@@ -35,31 +35,164 @@ function bypassHeaders(referer?: string): Record<string, string> {
   return h;
 }
 
-/** Fetch through the WebView network stack without cookies (see file header). */
+/**
+ * Fetch through the WebView network stack without cookies (see file header).
+ * Falls back to credentialed and then proxied requests so a single blocked
+ * strategy does not kill playback; every attempt is logged.
+ */
 async function cdnFetch(
   url: string,
   headers?: Record<string, string>,
 ): Promise<{ status: number; text: string; headers: Record<string, string> }> {
-  const r = await fetch(url, { credentials: 'omit', headers });
-  const h: Record<string, string> = {};
-  r.headers.forEach((v, k) => {
-    h[k.toLowerCase()] = v;
-  });
-  return { status: r.status, text: await r.text(), headers: h };
+  const label = url.slice(0, 110);
+  const origin = typeof location !== 'undefined' ? location.origin : '?';
+  const strategies: { name: string; run: () => Promise<Response> }[] = [
+    {
+      name: 'omit',
+      run: () => fetch(url, { credentials: 'omit', headers }),
+    },
+    {
+      name: 'include',
+      run: () => fetch(url, { credentials: 'include', headers }),
+    },
+    {
+      name: 'proxy',
+      run: () => {
+        const n = window.nekori;
+        if (!n || !n.fetch) throw new Error('proxy unavailable');
+        return n.fetch(url, { credentials: 'include', headers });
+      },
+    },
+  ];
+
+  let lastError = '';
+  for (const strategy of strategies) {
+    let r: Response;
+    try {
+      r = await strategy.run();
+    } catch (e) {
+      const err = e as Error;
+      lastError = (err && err.message) || String(e);
+      debugLog(
+        'fetch[' +
+          strategy.name +
+          '] THREW ' +
+          ((err && err.name) || 'Error') +
+          ': ' +
+          lastError +
+          ' url=' +
+          label +
+          ' origin=' +
+          origin,
+      );
+      continue;
+    }
+    const h: Record<string, string> = {};
+    r.headers.forEach((v, k) => {
+      h[k.toLowerCase()] = v;
+    });
+    const text = await r.text();
+    debugLog(
+      'fetch[' +
+        strategy.name +
+        '] ' +
+        label +
+        ' → ' +
+        r.status +
+        ' len=' +
+        text.length +
+        ' ct=' +
+        (h['content-type'] || '-') +
+        (h['cf-mitigated'] ? ' cf=' + h['cf-mitigated'] : '') +
+        (r.status >= 400
+          ? ' body=' + text.slice(0, 120).replace(/\s+/g, ' ')
+          : ''),
+    );
+    // A challenge page or an empty body is not a usable answer; try the next
+    // strategy instead of returning it.
+    if (r.status >= 400 && strategy.name !== 'proxy') continue;
+    return { status: r.status, text, headers: h };
+  }
+
+  throw new Error(
+    'Không gọi được ' +
+      new URL(url).host +
+      ' (' +
+      (lastError || 'mọi cách đều thất bại') +
+      '). origin=' +
+      origin,
+  );
 }
 
 async function cdnFetchBytes(
   url: string,
   headers?: Record<string, string>,
 ): Promise<{ status: number; bytes: Uint8Array }> {
-  const r = await fetch(url, { credentials: 'omit', headers });
-  return { status: r.status, bytes: new Uint8Array(await r.arrayBuffer()) };
+  const label = url.slice(0, 110);
+  const strategies: { name: string; run: () => Promise<Response> }[] = [
+    { name: 'omit', run: () => fetch(url, { credentials: 'omit', headers }) },
+    {
+      name: 'include',
+      run: () => fetch(url, { credentials: 'include', headers }),
+    },
+    {
+      name: 'proxy',
+      run: () => {
+        const n = window.nekori;
+        if (!n || !n.fetch) throw new Error('proxy unavailable');
+        return n.fetch(url, { credentials: 'include', headers });
+      },
+    },
+  ];
+
+  let lastError = '';
+  for (const strategy of strategies) {
+    let r: Response;
+    try {
+      r = await strategy.run();
+    } catch (e) {
+      const err = e as Error;
+      lastError = (err && err.message) || String(e);
+      debugLog(
+        'fetchBytes[' +
+          strategy.name +
+          '] THREW ' +
+          ((err && err.name) || 'Error') +
+          ': ' +
+          lastError +
+          ' url=' +
+          label,
+      );
+      continue;
+    }
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    debugLog(
+      'fetchBytes[' +
+        strategy.name +
+        '] ' +
+        label +
+        ' → ' +
+        r.status +
+        ' bytes=' +
+        bytes.length,
+    );
+    if (r.status >= 400 && strategy.name !== 'proxy') continue;
+    return { status: r.status, bytes };
+  }
+
+  throw new Error(
+    'Không tải được ' +
+      new URL(url).host +
+      ' (' +
+      (lastError || 'mọi cách đều thất bại') +
+      ').',
+  );
 }
 
-/** Join all `"…"` chunks after `const avsToken =` into one JWT. */
+/** Join all `"…"` chunks after `avsToken =` into one JWT. */
 export function extractAvsToken(html: string): string | null {
   const decl = html.match(
-    /const\s+avsToken\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*\+?\s*)+)\s*;/,
+    /(?:const|var|let)\s+avsToken\s*=\s*((?:"(?:[^"\\]|\\.)*"\s*\+?\s*)+)\s*;/,
   );
   if (decl && decl[1]) {
     const parts = decl[1].match(/"((?:[^"\\]|\\.)*)"/g);
@@ -78,7 +211,7 @@ export function extractAvsToken(html: string): string | null {
       }
     }
   }
-  const single = html.match(/const\s+avsToken\s*=\s*"([^"]+)"/);
+  const single = html.match(/(?:const|var|let)\s+avsToken\s*=\s*"([^"]+)"/);
   if (single && single[1]) return single[1];
   return null;
 }
@@ -91,41 +224,61 @@ export function getAvsPlayerUrl(): string {
 }
 
 /**
- * Compute the `pv` fingerprint the playlist endpoint now requires.
- * The player page ships a self-contained script that builds a detached DOM
- * tree and folds it into `window._avsPv`; run it and read the result.
+ * Compute the `pv` fingerprint and the session token the playlist endpoint
+ * requires. The player page ships one self-contained script that builds a
+ * detached DOM tree, folds it into `window._avsPv`, and re-encrypts the
+ * `avsToken` literal into `window._avsSk`. The literal in the HTML is a decoy:
+ * the playlist rejects it with `Invalid session`, so both values must come from
+ * running that script.
  */
-export function computeAvsPv(html: string): string {
+export function computeAvsPv(html: string): { pv: string; sk: string } {
   const marker = html.indexOf('_avsPv');
-  if (marker < 0) return '';
+  if (marker < 0) return { pv: '', sk: '' };
   const start = html.lastIndexOf('<script', marker);
   const end = html.indexOf('</script>', marker);
-  if (start < 0 || end < 0) return '';
+  if (start < 0 || end < 0) return { pv: '', sk: '' };
   const open = html.indexOf('>', start);
-  if (open < 0 || open > end) return '';
+  if (open < 0 || open > end) return { pv: '', sk: '' };
   const script = html.slice(open + 1, end).trim();
-  if (!script) return '';
+  if (!script) return { pv: '', sk: '' };
+
   const w = window as unknown as Record<string, unknown>;
-  const previous = w._avsPv;
+  const previousPv = w._avsPv;
+  const previousSk = w._avsSk;
+  const previousToken = w.avsToken;
   try {
+    // The script reads the page-scoped `avsToken` binding; expose the literal
+    // so it can re-encrypt it.
+    w.avsToken = extractAvsToken(html) || '';
     // eslint-disable-next-line no-new-func
     new Function(script)();
     const pv = typeof w._avsPv === 'string' ? (w._avsPv as string) : '';
-    debugLog('pv=' + pv);
-    return pv;
+    const sk = typeof w._avsSk === 'string' ? (w._avsSk as string) : '';
+    debugLog('pv=' + pv + ' sk=' + (sk ? sk.length + 'ch' : 'none'));
+    return { pv, sk };
   } catch (e) {
     debugLog('pv compute failed: ' + (e instanceof Error ? e.message : e));
-    return '';
+    return { pv: '', sk: '' };
   } finally {
-    if (previous === undefined) {
-      try {
-        delete w._avsPv;
-      } catch {
-        //
-      }
-    } else {
-      w._avsPv = previous;
+    restore(w, '_avsPv', previousPv);
+    restore(w, '_avsSk', previousSk);
+    restore(w, 'avsToken', previousToken);
+  }
+}
+
+function restore(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (value === undefined) {
+    try {
+      delete target[key];
+    } catch {
+      //
     }
+  } else {
+    target[key] = value;
   }
 }
 
@@ -526,45 +679,91 @@ async function decryptGoogleApisCdn(playerUrl: string): Promise<ResolvedMedia> {
   if (!videoHash || !baseUrl) {
     throw new Error('Không tìm thấy video hash/baseUrl trong URL player.');
   }
+  debugLog(
+    'player hash=' +
+      videoHash.slice(0, 12) +
+      '… base=' +
+      baseUrl +
+      ' origin=' +
+      (typeof location !== 'undefined' ? location.origin : '?'),
+  );
 
   const playerRes = await cdnFetch(playerUrl, bypassHeaders(playerUrl));
   const html = playerRes.text;
-  const avsToken = extractAvsToken(html);
-  if (!avsToken) {
+  const rawToken = extractAvsToken(html);
+  if (!rawToken) {
+    const idx = html.indexOf('avsToken');
     debugLog(
       'player page no avsToken HTTP=' +
         playerRes.status +
         ' html=' +
         html.length +
-        ' body=' +
-        html.slice(0, 60).replace(/\s+/g, ' '),
+        ' idx=' +
+        idx +
+        ' decl=' +
+        (idx >= 0
+          ? html.slice(Math.max(0, idx - 40), idx + 90).replace(/\s+/g, ' ')
+          : 'absent') +
+        ' challenge=' +
+        /Just a moment|Enable JavaScript and cookies|cf_chl_opt/i.test(html),
     );
-    throw new Error('Không tải được trang player (Cloudflare chặn).');
+    throw new Error(
+      'Trang player không có avsToken (HTTP ' +
+        playerRes.status +
+        ', ' +
+        html.length +
+        ' bytes).',
+    );
   }
-  debugLog('token ok len=' + avsToken.length + ' html=' + html.length);
+  debugLog('token literal len=' + rawToken.length + ' html=' + html.length);
 
+  const { pv, sk } = computeAvsPv(html);
+  if (!sk) {
+    throw new Error(
+      'Không tính được session token (script pv không chạy được).',
+    );
+  }
   const m3u8Url =
     baseUrl +
     '/playlist/' +
     videoHash +
     '/playlist.m3u8?token=' +
-    encodeURIComponent(avsToken) +
+    encodeURIComponent(sk) +
     '&fc=' +
     encodeURIComponent(btoa(new URL(baseUrl).hostname)) +
     '&pv=' +
-    encodeURIComponent(computeAvsPv(html));
+    encodeURIComponent(pv);
   lastPlayerUrl = playerUrl;
   const m3u8Res = await cdnFetch(
     m3u8Url,
     Object.assign({ Referer: playerUrl }, bypassHeaders()),
   );
   const m3u8Text = m3u8Res.text;
-  debugLog('playlist HTTP=' + m3u8Res.status + ' size=' + m3u8Text.length);
+  debugLog(
+    'playlist HTTP=' +
+      m3u8Res.status +
+      ' size=' +
+      m3u8Text.length +
+      ' pv=' +
+      pv +
+      ' env=' +
+      (m3u8Res.headers['x-envelope'] ? 'yes' : 'no') +
+      ' cn=' +
+      (m3u8Res.headers['x-edge-tag'] || '-').slice(0, 10),
+  );
+  if (m3u8Res.status !== 200) {
+    throw new Error(
+      'Playlist HTTP ' +
+        m3u8Res.status +
+        ': ' +
+        m3u8Text.slice(0, 120).replace(/\s+/g, ' '),
+    );
+  }
 
   const decrypted = await processEncryptedM3u8(
     m3u8Text,
     m3u8Res.headers || {},
-    avsToken,
+    sk,
   );
   if (!decrypted || !decrypted.trim()) {
     throw new Error('Giải mã googleapis thất bại.');
